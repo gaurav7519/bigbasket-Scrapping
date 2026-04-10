@@ -169,6 +169,13 @@ async def scrape_product_summary(page: Page) -> dict:
                 }
             });
 
+            // Product card: brand + product name
+            const brandEl = document.querySelector('._3TIT6');
+            if (brandEl) s.brand = brandEl.textContent.trim();
+
+            const nameEl = document.querySelector('.FkplV');
+            if (nameEl) s.product_name = nameEl.textContent.trim();
+
             return s;
         }
     """)
@@ -466,14 +473,43 @@ def main():
     df_summary = pd.DataFrame(summary_rows)
 
     # ── Sheet 2: Reviews ───────────────────────────────────────────────────
-    for r in reviews:
-        r["Product URL"] = product_url
+    product_name = summary.get("product_name", "")
+    brand        = summary.get("brand", "")
 
-    df_reviews = pd.DataFrame(reviews)
-    if "Published On" in df_reviews.columns:
-        df_reviews["Published On"] = pd.to_datetime(df_reviews["Published On"], errors="coerce", utc=True)
-        df_reviews = df_reviews.sort_values("Published On", ascending=False)
-        df_reviews["Published On"] = df_reviews["Published On"].dt.strftime("%Y-%m-%d %H:%M")
+    # Extract kg from product name  e.g. "Whole Wheat 10 kg" → "10"
+    kg_match = re.search(r"(\d+(?:\.\d+)?)\s*kg", product_name, re.IGNORECASE)
+    sku_kg   = kg_match.group(1) if kg_match else ""
+
+    rows = []
+    for r in reviews:
+        pub = r.get("Published On", "") or ""
+        try:
+            date_fmt = datetime.fromisoformat(str(pub).replace("Z", "+00:00")).strftime("%Y-%m-%d")
+        except Exception:
+            date_fmt = str(pub)[:10] if pub else ""
+
+        header = (r.get("Title") or "").strip()
+        text   = (r.get("Review") or "").strip()
+
+        rows.append({
+            "review_id":      r.get("Review ID", ""),
+            "brand":          brand,
+            "rating":         r.get("Rating", ""),
+            "date":           date_fmt,
+            "sku_KG":         sku_kg,
+            "category":       "atta",
+            "product_name":   product_name,
+            "platform_id":    "bigbasket",
+            "review_header":  header,
+            "review_text":    text,
+            "review_images":  "",
+            "combined_review": f"{header} {text}".strip(),
+            "url":            product_url,
+        })
+
+    df_reviews = pd.DataFrame(rows)
+    if "date" in df_reviews.columns:
+        df_reviews = df_reviews.sort_values("date", ascending=False)
 
     with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
         df_summary.to_excel(writer, sheet_name="Summary", index=False)
