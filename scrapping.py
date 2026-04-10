@@ -87,7 +87,94 @@ class ReviewAPICapture:
 
 # ── main scraper ──────────────────────────────────────────────────────────────
 
-async def scrape_all_reviews(product_url: str) -> list[dict]:
+def _reached_cutoff(reviews_dict: dict, until_date) -> bool:
+    """Return True if we have at least one review older than until_date (meaning
+    we've scrolled past the cutoff and can stop)."""
+    if until_date is None:
+        return False
+    for r in reviews_dict.values():
+        pub = r.get("Published On", "") or r.get("Submitted On", "")
+        if not pub:
+            continue
+        try:
+            d = datetime.fromisoformat(str(pub).replace("Z", "+00:00")).date()
+            if d < until_date:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _filter_by_date(reviews_dict: dict, until_date) -> dict:
+    """Remove reviews published before until_date."""
+    if until_date is None:
+        return reviews_dict
+    filtered = {}
+    for rid, r in reviews_dict.items():
+        pub = r.get("Published On", "") or r.get("Submitted On", "")
+        keep = True
+        if pub:
+            try:
+                d = datetime.fromisoformat(str(pub).replace("Z", "+00:00")).date()
+                keep = d >= until_date
+            except Exception:
+                pass
+        if keep:
+            filtered[rid] = r
+    return filtered
+
+
+async def scrape_product_summary(page: Page) -> dict:
+    """Extract overall rating, breakdown, and highlight scores from the review page DOM."""
+    return await page.evaluate("""
+        () => {
+            const s = {};
+
+            // Overall rating
+            const ratingEl = document.querySelector('._1q4Li');
+            if (ratingEl) s.overall_rating = ratingEl.textContent.trim().split('\\n')[0].trim();
+
+            // Total ratings + reviews count
+            const countEl = document.querySelector('.gmwyk');
+            if (countEl) {
+                const txt = countEl.textContent.trim();
+                const rm  = txt.match(/([\\d,]+)\\s*Ratings/);
+                const rv  = txt.match(/([\\d,]+)\\s*Reviews/);
+                s.total_ratings = rm ? rm[1].replace(/,/g,'') : '';
+                s.total_reviews = rv ? rv[1].replace(/,/g,'') : '';
+            }
+
+            // Star breakdown
+            document.querySelectorAll('._2WvKG').forEach(el => {
+                const star  = el.querySelector('._3WAZd');
+                const count = el.querySelector('._3aK0L');
+                if (star && count) {
+                    const n = star.textContent.trim().replace(/\\D/g,'');
+                    s['star_' + n] = count.textContent.trim();
+                }
+            });
+
+            // Highlights (Softness, Puffiness, Taste …)
+            s.highlights = [];
+            document.querySelectorAll('._28196').forEach(el => {
+                const score   = el.querySelector('.xhZMN');
+                const label   = el.querySelector('._3v1xg');
+                const ratings = el.querySelector('._3mmpM');
+                if (score && label) {
+                    s.highlights.push({
+                        attribute: label.textContent.trim(),
+                        score:     score.textContent.trim(),
+                        ratings:   ratings ? ratings.textContent.trim().replace(/\\D/g,'') : ''
+                    });
+                }
+            });
+
+            return s;
+        }
+    """)
+
+
+async def scrape_all_reviews(product_url: str, until_date=None) -> tuple[dict, list[dict]]:
     product_id, slug = extract_product_info(product_url)
     start_url = build_review_url(product_id, slug, page=1)
     print(f"\n[INFO] Product ID : {product_id}")
@@ -119,6 +206,14 @@ async def scrape_all_reviews(product_url: str) -> list[dict]:
         print("[STEP 1] Loading review page …")
         await page.goto(start_url, wait_until="domcontentloaded", timeout=60_000)
         await page.wait_for_timeout(3000)
+
+        # ── Step 1b: scrape product summary (rating, breakdown, highlights) ─
+        print("[STEP 1b] Scraping product summary …")
+        summary = await scrape_product_summary(page)
+        summary["product_url"] = product_url
+        print(f"  Overall rating : {summary.get('overall_rating', 'N/A')}")
+        print(f"  Total ratings  : {summary.get('total_ratings', 'N/A')}")
+        print(f"  Total reviews  : {summary.get('total_reviews', 'N/A')}")
 
         # ── Step 2: extract initial reviews from __PRELOADED_STATE__ ──────
         state_str = await page.evaluate("""
@@ -213,6 +308,11 @@ async def scrape_all_reviews(product_url: str) -> list[dict]:
             else:
                 stale_rounds = 0  # reset on progress
 
+            # Stop if we've scrolled past the cutoff date
+            if _reached_cutoff(all_reviews, until_date):
+                print(f"[INFO] Reached cutoff date ({until_date}). Stopping scroll.")
+                break
+
             # Safety: if we already have all reviews, stop early
             if total_count and new_count >= total_count:
                 print("[INFO] Collected all reported reviews.")
@@ -294,6 +394,10 @@ async def scrape_all_reviews(product_url: str) -> list[dict]:
                         api_page += 1
                         time.sleep(0.5)
 
+                        if _reached_cutoff(all_reviews, until_date):
+                            print(f"[INFO] Reached cutoff date ({until_date}). Stopping API fetch.")
+                            break
+
                         if total_count and len(all_reviews) >= total_count:
                             break
                     except Exception as e:
@@ -302,7 +406,8 @@ async def scrape_all_reviews(product_url: str) -> list[dict]:
 
         await browser.close()
 
-    return list(all_reviews.values())
+    all_reviews = _filter_by_date(all_reviews, until_date)
+    return summary, list(all_reviews.values())
 
 
 # ── entry point ───────────────────────────────────────────────────────────────
@@ -317,7 +422,16 @@ def main():
         print("No URL provided.")
         sys.exit(1)
 
-    reviews = asyncio.run(scrape_all_reviews(product_url))
+    until_date = None
+    until_date_str = input("Scrape until date (DD-MM-YYYY, leave blank for all): ").strip()
+    if until_date_str:
+        try:
+            until_date = datetime.strptime(until_date_str, "%d-%m-%Y").date()
+            print(f"[INFO] Will scrape reviews published on or after {until_date}")
+        except ValueError:
+            print("[WARN] Invalid date format — expected DD-MM-YYYY. Scraping all reviews.")
+
+    summary, reviews = asyncio.run(scrape_all_reviews(product_url, until_date=until_date))
 
     if not reviews:
         print("\n[WARN] No reviews were collected.")
@@ -333,14 +447,38 @@ def main():
     os.makedirs(reviews_dir, exist_ok=True)
     output_path = os.path.join(reviews_dir, output_file)
 
-    df = pd.DataFrame(reviews)
-    # Sort by published date descending
-    if "Published On" in df.columns:
-        df["Published On"] = pd.to_datetime(df["Published On"], errors="coerce", utc=True)
-        df = df.sort_values("Published On", ascending=False)
-        df["Published On"] = df["Published On"].dt.strftime("%Y-%m-%d %H:%M")
+    # ── Sheet 1: Product Summary ───────────────────────────────────────────
+    summary_rows = [
+        {"Field": "Product URL",    "Value": summary.get("product_url", product_url)},
+        {"Field": "Overall Rating", "Value": summary.get("overall_rating", "")},
+        {"Field": "Total Ratings",  "Value": summary.get("total_ratings", "")},
+        {"Field": "Total Reviews",  "Value": summary.get("total_reviews", "")},
+        {"Field": "5 Star",         "Value": summary.get("star_5", "")},
+        {"Field": "4 Star",         "Value": summary.get("star_4", "")},
+        {"Field": "3 Star",         "Value": summary.get("star_3", "")},
+        {"Field": "2 Star",         "Value": summary.get("star_2", "")},
+        {"Field": "1 Star",         "Value": summary.get("star_1", "")},
+    ]
+    for h in summary.get("highlights", []):
+        summary_rows.append({"Field": f"{h['attribute']} Score",   "Value": h.get("score", "")})
+        summary_rows.append({"Field": f"{h['attribute']} Ratings", "Value": h.get("ratings", "")})
 
-    df.to_excel(output_path, index=False, engine="openpyxl")
+    df_summary = pd.DataFrame(summary_rows)
+
+    # ── Sheet 2: Reviews ───────────────────────────────────────────────────
+    for r in reviews:
+        r["Product URL"] = product_url
+
+    df_reviews = pd.DataFrame(reviews)
+    if "Published On" in df_reviews.columns:
+        df_reviews["Published On"] = pd.to_datetime(df_reviews["Published On"], errors="coerce", utc=True)
+        df_reviews = df_reviews.sort_values("Published On", ascending=False)
+        df_reviews["Published On"] = df_reviews["Published On"].dt.strftime("%Y-%m-%d %H:%M")
+
+    with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
+        df_summary.to_excel(writer, sheet_name="Summary", index=False)
+        df_reviews.to_excel(writer, sheet_name="Reviews", index=False)
+
     print(f"[SAVED] {output_path}")
 
 
