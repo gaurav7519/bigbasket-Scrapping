@@ -1,0 +1,5 @@
+*
+!.gitignore
+!scrapping.py
+!reviews/
+reviews/*.xlsx
